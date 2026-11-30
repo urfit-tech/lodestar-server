@@ -51,6 +51,8 @@ describe('Class OrderLogCsvHeaderMapping', () => {
         ['發票開立時間']: 'invoiceIssuedAt',
         ['發票狀態']: 'invoiceStatus',
         ['商品備註']: 'specification',
+        ['退款金額']: 'refundAmount',
+        ['實收金額']: 'receivedAmount',
       }).toEqual(header);
     });
   });

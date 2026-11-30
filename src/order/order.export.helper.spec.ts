@@ -1,4 +1,9 @@
-import { buildPaymentMethodDisplayMap, firstMatchMap, resolvePaymentMethodDisplay } from './order.export.helper';
+import {
+  buildPaymentMethodDisplayMap,
+  firstMatchMap,
+  resolvePaymentMethodDisplay,
+  sumRefundAmount,
+} from './order.export.helper';
 
 describe('firstMatchMap', () => {
   it('keeps the FIRST entry on duplicate keys (matches Array.find first-match semantics)', () => {
@@ -80,5 +85,27 @@ describe('order export payment method helpers', () => {
     const map = buildPaymentMethodDisplayMap([{ name: 'x', displayName: null as any }]);
     expect(map.has('x')).toBe(true);
     expect(resolvePaymentMethodDisplay('x', map)).toBe('');
+  });
+});
+
+describe('sumRefundAmount', () => {
+  it('sums only REFUND payment logs', () => {
+    expect(
+      sumRefundAmount([
+        { status: 'SUCCESS', price: 5720 },
+        { status: 'REFUND', price: 350 },
+        { status: 'REFUND', price: '150.5' },
+        { status: 'FAILED', price: 99 },
+      ]),
+    ).toBe(500.5);
+  });
+
+  it('returns 0 when there is no refund', () => {
+    expect(sumRefundAmount([{ status: 'SUCCESS', price: 100 }])).toBe(0);
+    expect(sumRefundAmount([])).toBe(0);
+  });
+
+  it('treats null price / null status as 0 / not refund', () => {
+    expect(sumRefundAmount([{ status: 'REFUND', price: null }, { status: null, price: 10 }])).toBe(0);
   });
 });
