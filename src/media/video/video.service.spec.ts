@@ -196,6 +196,36 @@ describe('VideoService', () => {
       await expect(within(relay.relayed(), 'relay promise')).resolves.toBeUndefined();
     });
 
+    it('does not contact the CDN when the viewer disconnected before the relay started', async () => {
+      const cdn = await listen((_request, response) => response.end('unexpected'));
+      const cdnSpy = useCdn(cdn.port);
+      let relayed: Promise<void>;
+      let relayStarted: () => void;
+      const relayStart = new Promise<void>(resolve => (relayStarted = resolve));
+      // the API side here only calls proxyMediaFile once the viewer's connection is gone,
+      // like a request that is cancelled while it is still in the middleware in front of the handler
+      const { port } = await listen((_request, response) => {
+        const expressLike = Object.assign(response, {
+          status: (code: number) => {
+            response.statusCode = code;
+            return expressLike;
+          },
+        });
+        response.once('close', () => {
+          relayed = service.proxyMediaFile(key, 'Expires=1&Signature=abc', undefined, expressLike as any, 'jest');
+          relayStarted();
+        });
+      });
+
+      const viewer = http.get({ host: '127.0.0.1', port, path: '/', agent: false });
+      viewer.on('error', () => undefined);
+      viewer.once('socket', socket => socket.once('connect', () => setTimeout(() => viewer.destroy(), 20)));
+
+      await within(relayStart, 'relay started after the viewer left');
+      await expect(within(relayed, 'relay promise')).resolves.toBeUndefined();
+      expect(cdnSpy).not.toHaveBeenCalled();
+    });
+
     it('rejects when the CDN cannot be reached', async () => {
       const cdn = await listen(() => undefined);
       await new Promise(resolve => cdn.server.close(resolve));

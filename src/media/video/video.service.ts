@@ -350,6 +350,10 @@ export class VideoService {
     if (safeRange) {
       headers.range = safeRange;
     }
+    if (response.destroyed) {
+      // the viewer disconnected before this request got here; there is nobody to relay to
+      return Promise.resolve();
+    }
     return new Promise((resolve, reject) => {
       let settled = false;
       let upstreamEnded = false;
@@ -364,6 +368,7 @@ export class VideoService {
         if (response.destroyed) {
           // the viewer left while the CDN was answering; there is nobody to relay to
           upstreamRes.destroy();
+          settle();
           return;
         }
         response.status(upstreamRes.statusCode || 502);
