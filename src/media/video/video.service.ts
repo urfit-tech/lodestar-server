@@ -392,17 +392,45 @@ export class VideoService {
       headers.range = safeRange;
     }
     return new Promise((resolve, reject) => {
+      let settled = false;
+      let upstreamEnded = false;
+      const settle = (error?: Error) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        error ? reject(error) : resolve();
+      };
       const upstream = https.get(upstreamUrl, { headers }, upstreamRes => {
+        if (response.destroyed) {
+          // the viewer left while the CDN was answering; there is nobody to relay to
+          upstreamRes.destroy();
+          return;
+        }
         response.status(upstreamRes.statusCode || 502);
         for (const header of ['content-type', 'content-length', 'accept-ranges', 'content-range', 'cache-control']) {
           const value = upstreamRes.headers[header];
           value && response.setHeader(header, value as string);
         }
         upstreamRes.pipe(response);
-        upstreamRes.on('end', resolve);
-        upstreamRes.on('error', reject);
+        upstreamRes.on('end', () => {
+          upstreamEnded = true;
+          settle();
+        });
+        upstreamRes.on('error', settle);
       });
-      upstream.on('error', reject);
+      upstream.on('error', settle);
+      // pipe() only pauses the CDN response when the viewer disconnects. Without this the
+      // CDN socket, the data buffered on it and this promise stay for the life of the process.
+      response.on('close', () => {
+        if (response.writableFinished) {
+          return;
+        }
+        settle();
+        if (!upstreamEnded) {
+          upstream.destroy();
+        }
+      });
     });
   }
 }
