@@ -1,4 +1,4 @@
-import { IsString, IsNotEmpty } from 'class-validator';
+import { IsString, IsNotEmpty, IsNumber } from 'class-validator';
 
 import { OrderLogCsvHeaderMapping } from './csvHeaderMapping';
 
@@ -128,6 +128,12 @@ export class CsvRawOrderLog {
   @IsString()
   specification: string;
 
+  @IsNumber()
+  refundAmount: number;
+
+  @IsNumber()
+  receivedAmount: number;
+
   public serializeToCsvRawRow(header: OrderLogCsvHeaderMapping): Record<string, string | number | string> {
     return {
       [header.orderLogId]: this.orderLogId,
@@ -169,6 +175,8 @@ export class CsvRawOrderLog {
       [header.invoiceIssuedAt]: this.invoiceIssuedAt,
       [header.invoiceStatus]: this.invoiceStatus,
       [header.specification]: this.specification,
+      [header.refundAmount]: this.refundAmount,
+      [header.receivedAmount]: this.receivedAmount,
     };
   }
 }

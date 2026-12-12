@@ -27,7 +27,12 @@ import { ProductOwner } from '~/product/product.type';
 import { VoucherInfrastructure } from '~/voucher/voucher.infra';
 import { PaymentInfrastructure } from '~/payment/payment.infra';
 import { PaymentMethod } from '~/payment/payment_method.entity';
-import { buildPaymentMethodDisplayMap, firstMatchMap, resolvePaymentMethodDisplay } from './order.export.helper';
+import {
+  buildPaymentMethodDisplayMap,
+  firstMatchMap,
+  resolvePaymentMethodDisplay,
+  sumRefundAmount,
+} from './order.export.helper';
 
 dayjs.extend(timezone);
 @Injectable()
@@ -123,6 +128,8 @@ export class OrderService {
       },
       paymentLogs: {
         no: true,
+        status: true,
+        price: true,
         createdAt: true,
         paidAt: true,
         options: true,
@@ -383,6 +390,8 @@ export class OrderService {
           orderProductTotalPrice - orderDiscountTotalPrice + ((getValue(each.shipping, 'fee') as number) || 0),
           0,
         );
+        csvRawOrderLog.refundAmount = sumRefundAmount(each.paymentLogs);
+        csvRawOrderLog.receivedAmount = Math.max(csvRawOrderLog.orderLogTotalPrice - csvRawOrderLog.refundAmount, 0);
         csvRawOrderLog.sharingCode = sharingCode;
         csvRawOrderLog.sharingNote = sharingNote;
         csvRawOrderLog.referrer = getValue(each.invoiceOptions, 'referrerEmail');

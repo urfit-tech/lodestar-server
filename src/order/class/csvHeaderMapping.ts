@@ -156,6 +156,14 @@ export class OrderLogCsvHeaderMapping {
   @IsNotEmpty()
   specification: string;
 
+  @IsString()
+  @IsNotEmpty()
+  refundAmount: string;
+
+  @IsString()
+  @IsNotEmpty()
+  receivedAmount: string;
+
   public async createHeader() {
     this.orderLogId = '訂單編號';
     this.paymentLogNo = '交易編號';
@@ -196,6 +204,8 @@ export class OrderLogCsvHeaderMapping {
     this.invoiceIssuedAt = '發票開立時間';
     this.invoiceStatus = '發票狀態';
     this.specification = '商品備註';
+    this.refundAmount = '退款金額';
+    this.receivedAmount = '實收金額';
 
     return this;
   }
@@ -241,6 +251,8 @@ export class OrderLogCsvHeaderMapping {
       ['發票開立時間']: 'invoiceIssuedAt',
       ['發票狀態']: 'invoiceStatus',
       ['商品備註']: 'specification',
+      ['退款金額']: 'refundAmount',
+      ['實收金額']: 'receivedAmount',
     };
   }
 }

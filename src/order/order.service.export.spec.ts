@@ -113,9 +113,11 @@ describe('OrderService export (regression snapshot)', () => {
     return orderExecutor;
   };
 
-  const buildPaymentLog = (opts: { no: string; method?: string | null; paidAt?: Date | null; invoiceIssuedAt?: Date | null }): PaymentLog => {
+  const buildPaymentLog = (opts: { no: string; method?: string | null; paidAt?: Date | null; invoiceIssuedAt?: Date | null; status?: string | null; price?: number | null }): PaymentLog => {
     const paymentLog = new PaymentLog();
     paymentLog.no = opts.no;
+    paymentLog.status = opts.status ?? null;
+    paymentLog.price = opts.price ?? null;
     paymentLog.method = opts.method ?? null;
     paymentLog.paidAt = opts.paidAt ?? null;
     paymentLog.invoiceIssuedAt = opts.invoiceIssuedAt ?? null;
@@ -327,6 +329,29 @@ describe('OrderService export (regression snapshot)', () => {
       paymentMethodsFixture,
     );
     expect(rows).toMatchSnapshot();
+  });
+
+  it('orderLogToRawCsv appends refund amount and received amount as the last two columns', async () => {
+    const orderLog = new OrderLog();
+    Object.assign(orderLog, orderLog2);
+    orderLog.paymentLogs = [
+      buildPaymentLog({ no: 'PAY-REFUND', status: 'REFUND', price: 100 }),
+      buildPaymentLog({ no: 'PAY-OK', status: 'SUCCESS', price: 300 }),
+    ];
+    const headerInfos = await new OrderLogCsvHeaderMapping().createHeader();
+    const [row] = await service.orderLogToRawCsv(headerInfos, [orderLog], [], [], [], []);
+    const keys = Object.keys(row);
+    expect(keys.slice(-3)).toEqual(['商品備註', '退款金額', '實收金額']);
+    expect(row['訂單總額']).toBe(300);
+    expect(row['退款金額']).toBe(100);
+    expect(row['實收金額']).toBe(200);
+  });
+
+  it('orderLogToRawCsv shows 0 refund and full received amount when there is no refund', async () => {
+    const headerInfos = await new OrderLogCsvHeaderMapping().createHeader();
+    const [row] = await service.orderLogToRawCsv(headerInfos, [orderLog2], [], [], [], []);
+    expect(row['退款金額']).toBe(0);
+    expect(row['實收金額']).toBe(row['訂單總額']);
   });
 
   it('orderProductToRawCsv output is stable (regression snapshot)', async () => {

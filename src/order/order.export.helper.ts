@@ -37,3 +37,11 @@ export function resolvePaymentMethodDisplay(
   }
   return rawMethod;
 }
+
+export function sumRefundAmount(
+  paymentLogs: Array<{ status?: string | null; price?: number | string | null }>,
+): number {
+  return paymentLogs
+    .filter(payment => payment.status === 'REFUND')
+    .reduce((total, payment) => total + (parseFloat(payment.price as any) || 0), 0);
+}
