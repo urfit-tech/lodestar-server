@@ -20,6 +20,8 @@ describe('ProgramService', () => {
   const mockProgramInfrastructure = {
     getProgramContentProgressByIdAndMemberId: jest.fn(),
     trackProgramContentProgress: jest.fn(),
+    getEnrolledProgramContentById: jest.fn(),
+    getProgramContentInfo: jest.fn(),
   };
 
   beforeEach(async () => {
@@ -221,6 +223,64 @@ describe('ProgramService', () => {
         },
         manager,
       );
+    });
+  });
+
+  describe('getEnrolledProgramContentById', () => {
+    const basicInfo = { id: 'content1', title: 'Unit 1', displayMode: 'payToWatch' };
+    const fullContent = {
+      id: 'content1',
+      title: 'Unit 1',
+      displayMode: 'payToWatch',
+      contentType: 'text',
+      audios: [],
+      videos: [{ id: 'video1', data: { name: 'lesson.mp4' } }],
+      attachment: [{ id: 'attachment1' }],
+      programContentBody: { id: 'body1', type: 'text', description: 'paid article', data: { url: 'x' } },
+    };
+
+    beforeEach(() => {
+      mockMemberService.getMembersByCondition.mockResolvedValue({ data: [{ id: 'member1' }] });
+      mockProgramInfrastructure.getProgramContentInfo.mockResolvedValue(basicInfo);
+    });
+
+    afterEach(() => {
+      jest.clearAllMocks();
+    });
+
+    it('returns only basic info when the member has no equity', async () => {
+      mockProgramInfrastructure.getEnrolledProgramContentById.mockResolvedValueOnce({
+        ...fullContent,
+        isEquity: false,
+      });
+
+      const result = await service.getEnrolledProgramContentById('app1', 'member1', 'program1', 'content1', undefined);
+
+      expect(result).toEqual({ ...basicInfo, isEquity: false });
+      expect(result).not.toHaveProperty('programContentBody');
+      expect(result).not.toHaveProperty('videos');
+      expect(result).not.toHaveProperty('audios');
+      expect(result).not.toHaveProperty('attachment');
+    });
+
+    it('returns the full unit when the member has equity', async () => {
+      mockProgramInfrastructure.getEnrolledProgramContentById.mockResolvedValueOnce({
+        ...fullContent,
+        isEquity: true,
+      });
+
+      const result = await service.getEnrolledProgramContentById('app1', 'member1', 'program1', 'content1', undefined);
+
+      expect(result).toEqual({ ...basicInfo, ...fullContent, isEquity: true });
+    });
+
+    it('throws E_NO_MEMBER when the member is not in the app', async () => {
+      mockMemberService.getMembersByCondition.mockResolvedValueOnce({ data: [] });
+
+      await expect(
+        service.getEnrolledProgramContentById('app1', 'member1', 'program1', 'content1', undefined),
+      ).rejects.toMatchObject({ code: 'E_NO_MEMBER' });
+      expect(mockProgramInfrastructure.getEnrolledProgramContentById).not.toHaveBeenCalled();
     });
   });
 });

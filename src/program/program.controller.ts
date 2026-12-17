@@ -79,11 +79,14 @@ export class ProgramController {
     const isTrial = programContent.displayMode === 'trial';
     const isLoginToTrial = programContent.displayMode === 'loginToTrial';
     const member = !!authorization && (await this._verifyAuthorization(authorization));
+    // PROGRAM_ADMIN and login-to-trial only open units of the member's own app.
+    const isMemberOfContentApp = !!member && member.appId === programContent.appId;
 
     const extraAllowPermission = !!member && ['PROGRAM_NORMAL'].find(e => member.permissions.includes(e));
-    const adminPermission = !!member && ['PROGRAM_ADMIN'].find(e => member.permissions.includes(e));
+    const adminPermission =
+      !!member && isMemberOfContentApp && ['PROGRAM_ADMIN'].find(e => member.permissions.includes(e));
 
-    return adminPermission || (!!member && isLoginToTrial) || isTrial
+    return adminPermission || (isMemberOfContentApp && isLoginToTrial) || isTrial
       ? { ...programContent, isEquity: true }
       : !!member
       ? this.programService.getEnrolledProgramContentById(
