@@ -383,17 +383,7 @@ describe('ProgramController (e2e)', () => {
       expect(result.body).toEqual({
         id: programContent.id,
         title: programContent.title,
-        contentType: programContent.contentType,
         displayMode: programContent.displayMode,
-        audios: [],
-        videos: [],
-        attachment: [],
-        programContentBody: {
-          data: programContentBody.data,
-          description: programContentBody.description,
-          id: programContentBody.id,
-          type: programContentBody.type,
-        },
         isEquity: false,
       });
     });
@@ -421,17 +411,7 @@ describe('ProgramController (e2e)', () => {
       expect(result.body).toEqual({
         id: programContent.id,
         title: programContent.title,
-        contentType: programContent.contentType,
         displayMode: programContent.displayMode,
-        audios: [],
-        videos: [],
-        attachment: [],
-        programContentBody: {
-          data: programContentBody.data,
-          description: programContentBody.description,
-          id: programContentBody.id,
-          type: programContentBody.type,
-        },
         isEquity: false,
       });
     });
@@ -458,17 +438,7 @@ describe('ProgramController (e2e)', () => {
       expect(result.body).toEqual({
         id: programContent.id,
         title: programContent.title,
-        contentType: programContent.contentType,
         displayMode: programContent.displayMode,
-        audios: [],
-        videos: [],
-        attachment: [],
-        programContentBody: {
-          data: programContentBody.data,
-          description: programContentBody.description,
-          id: programContentBody.id,
-          type: programContentBody.type,
-        },
         isEquity: false,
       });
     });
@@ -495,18 +465,71 @@ describe('ProgramController (e2e)', () => {
       expect(result.body).toEqual({
         id: programContent.id,
         title: programContent.title,
-        contentType: programContent.contentType,
         displayMode: programContent.displayMode,
-        audios: [],
-        videos: [],
-        attachment: [],
-        programContentBody: {
-          data: programContentBody.data,
-          description: programContentBody.description,
-          id: programContentBody.id,
-          type: programContentBody.type,
-        },
         isEquity: false,
+      });
+    });
+
+    describe('member of another app', () => {
+      const otherApp = new App();
+      otherApp.id = 'test-other';
+      otherApp.symbol = 'TSO';
+      otherApp.appPlan = appPlan;
+
+      const otherAppMember = new Member();
+      otherAppMember.id = v4();
+      otherAppMember.appId = otherApp.id;
+      otherAppMember.email = 'other-app-member@example.com';
+      otherAppMember.username = 'other-app-member';
+      otherAppMember.role = 'general-member';
+      otherAppMember.passhash = bcrypt.hashSync(password, 1);
+
+      const signOtherAppMemberToken = (permissions: string[]) => {
+        const jwtSecret = application
+          .get<ConfigService<{ HASURA_JWT_SECRET: string }>>(ConfigService)
+          .getOrThrow('HASURA_JWT_SECRET');
+        return jwt.sign(
+          {
+            sub: otherAppMember.id,
+            memberId: otherAppMember.id,
+            appId: otherApp.id,
+            role: 'general-member',
+            permissions,
+          },
+          jwtSecret,
+        );
+      };
+
+      beforeEach(async () => {
+        await appRepo.save(otherApp);
+        await memberRepo.save(otherAppMember);
+      });
+
+      it(`Should return program basic info to a PROGRAM_ADMIN member of another app`, async () => {
+        const header = { authorization: `Bearer ${signOtherAppMemberToken(['PROGRAM_ADMIN'])}`, host: appHost.host };
+
+        const result = await request(application.getHttpServer()).get(`${route}`).set(header);
+
+        expect(result.body).toEqual({
+          id: programContent.id,
+          title: programContent.title,
+          displayMode: programContent.displayMode,
+          isEquity: false,
+        });
+      });
+
+      it(`Should return program basic info of a login-to-trial unit to a member of another app`, async () => {
+        await programContentRepo.update({ id: programContent.id }, { displayMode: 'loginToTrial' });
+        const header = { authorization: `Bearer ${signOtherAppMemberToken([])}`, host: appHost.host };
+
+        const result = await request(application.getHttpServer()).get(`${route}`).set(header);
+
+        expect(result.body).toEqual({
+          id: programContent.id,
+          title: programContent.title,
+          displayMode: 'loginToTrial',
+          isEquity: false,
+        });
       });
     });
 
