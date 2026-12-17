@@ -137,7 +137,7 @@ class MetadataDTO {
 
 export class ProgramContentResponseDTO {
   @ApiProperty()
-  appid: string;
+  appId: string;
 
   @ApiProperty()
   id: string;

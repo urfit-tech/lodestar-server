@@ -21,7 +21,7 @@ describe('DTO Classes', () => {
     programResponseDTO.abstract = 'abstractValue';
 
     programContentResponseDTO = new ProgramContentResponseDTO();
-    programContentResponseDTO.appid = 'appidValue';
+    programContentResponseDTO.appId = 'appIdValue';
     programContentResponseDTO.id = 'idValue';
     programContentResponseDTO.title = 'titleValue';
     programContentResponseDTO.abstract = null;
@@ -68,7 +68,7 @@ describe('DTO Classes', () => {
   });
 
   it('ProgramContentResponseDTO should have correct properties and types', () => {
-    expect(programContentResponseDTO).toHaveProperty('appid');
+    expect(programContentResponseDTO).toHaveProperty('appId');
     expect(programContentResponseDTO).toHaveProperty('id');
     expect(programContentResponseDTO).toHaveProperty('title');
     expect(programContentResponseDTO).toHaveProperty('abstract');
