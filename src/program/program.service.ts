@@ -203,6 +203,12 @@ export class ProgramService {
 
     const programContentInfo = await this.programInfra.getProgramContentInfo(programContentId, this.entityManager);
 
+    // Without equity the member gets the same basic info as an anonymous visitor;
+    // the unit's body, videos, audios and attachments are only sent to members who can view it.
+    if (!enrolledProgramContentId.isEquity) {
+      return { ...programContentInfo, isEquity: false };
+    }
+
     return { ...programContentInfo, ...enrolledProgramContentId };
   }
 
