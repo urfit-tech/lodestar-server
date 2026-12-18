@@ -11,6 +11,13 @@ import {
   FetchActivitiesResponseDto,
 } from './dto/activity.dto';
 
+// The caller of the public activity endpoint, as proven by its token.
+export interface ActivityViewer {
+  memberId: string;
+  // App owner or ACTIVITY_ADMIN of the token's app.
+  isManager: boolean;
+}
+
 @Injectable()
 export class ActivityService {
   constructor(
@@ -45,15 +52,40 @@ export class ActivityService {
     return res;
   }
 
-  public async getActivityByMemberId(activityId: string, memberId?: string, includeDeleted?: boolean, appId?: string) {
-    // Todo: check permission
-    // ...
-
+  /**
+   * Activity page data, or null when the activity is missing or hidden from this caller.
+   * `viewer` is set only when the request carried a verified token; `memberId` then came from that token
+   * (see ActivityController). Without a viewer, `memberId` is an unverified query value: its enrollment still
+   * fills orderId for the deployed storefront, but it never unlocks a hidden activity or an online link.
+   */
+  public async getActivityByMemberId(
+    activityId: string,
+    memberId?: string,
+    includeDeleted?: boolean,
+    appId?: string,
+    viewer?: ActivityViewer,
+  ) {
     const activity = await this.activityInfra.getPublishedActivity(this.entityManager, activityId, appId);
+    if (!activity?.id) {
+      return null;
+    }
     // Anonymous callers get no enrollment data.
     const activityTickets = memberId
       ? await this.activityInfra.getActivityTicketEnrollment(activityId, memberId, this.entityManager)
       : [];
+    // Rows of the member's other activity orders come back with a null activityTicketId.
+    const verifiedEnrollments = viewer ? activityTickets.filter(ticket => ticket.activityTicketId) : [];
+    const canManage = !!viewer && (viewer.isManager || (!!viewer.memberId && viewer.memberId === activity.organizerId));
+
+    const isHidden = !activity.publishedAt || !!activity.deletedAt;
+    if (isHidden && !canManage && verifiedEnrollments.length === 0) {
+      return null;
+    }
+
+    // A session can sit in several tickets; the storefront shows its link when any of them is enrolled.
+    const linkedSessionIds = new Set<string>(
+      verifiedEnrollments.flatMap(ticket => (ticket.activitySession || []).map(session => session?.id)).filter(Boolean),
+    );
 
     const participants = await this.activityInfra.getActivityTicketEnrollmentCount(activityId, this.entityManager);
 
@@ -75,7 +107,9 @@ export class ActivityService {
               .sort((a, b) => a.activitySession.startedAt - b.activitySession.startedAt)
               .map(st => {
                 const attended = !!enrolledTicket?.activitySession?.find(s => s.id === st.activitySession.id)?.attended;
-                return { ...st, activitySession: { ...st.activitySession, attended } };
+                const onlineLink =
+                  canManage || linkedSessionIds.has(st.activitySession.id) ? st.activitySession.onlineLink : null;
+                return { ...st, activitySession: { ...st.activitySession, attended, onlineLink } };
               }),
           };
         }),

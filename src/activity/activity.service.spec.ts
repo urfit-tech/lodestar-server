@@ -36,6 +36,8 @@ describe('ActivityService', () => {
 
     mockActivityInfra.getPublishedActivity = jest.fn().mockResolvedValue({
       id: activityId,
+      publishedAt: new Date('2020-01-01T00:00:00Z'),
+      deletedAt: null,
       activityTickets: [
         {
           id: 'ticket-1',
