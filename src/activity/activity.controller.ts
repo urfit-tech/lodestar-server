@@ -3,6 +3,7 @@ import {
   Get,
   Headers,
   Logger,
+  NotFoundException,
   Param,
   ParseIntPipe,
   Query,
@@ -11,7 +12,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
-import { ActivityService } from './activity.service';
+import { ActivityService, ActivityViewer } from './activity.service';
 import { ActivityCollectionDTO, ActivityParticipantResponse, FetchActivitiesResponseDto } from './dto/activity.dto';
 import { Request } from 'express';
 import { APIException } from '~/api.excetion';
@@ -24,7 +25,15 @@ import { AppCache } from '~/app/app.type';
 import { AuthService } from '~/auth/auth.service';
 import { JwtMember } from '~/auth/auth.dto';
 import { Local } from '~/decorator';
-import { MEMBER_PAGE_ACTIVITY_STAFF_PERMISSIONS, resolveTargetMemberId } from '~/auth/authorization.helper';
+import {
+  isAppOwnerOrHasAnyPermission,
+  MEMBER_PAGE_ACTIVITY_STAFF_PERMISSIONS,
+  resolveTargetMemberId,
+} from '~/auth/authorization.helper';
+
+// Same rule as the admin activity list (lodestar-app-admin, -xuemi ActivityCollectionAdminPage):
+// the app owner and ACTIVITY_ADMIN see every activity of the app; others only those they organize.
+const ACTIVITY_MANAGER_PERMISSIONS: ReadonlyArray<string> = [PermissionSet.ACTIVITY_ADMIN];
 
 const ACTIVITY_ADMIN_PERMISSION_GROUP: PermissionSet[] = [
   PermissionSet.ACTIVITY_ADMIN,
@@ -83,6 +92,8 @@ export class ActivityController {
   // - With a Bearer token: the token's member (or, for staff / app owner, ?memberId) in the token's app.
   // - Without a token: legacy behavior kept for the deployed storefront (useEnrolledActivity sends ?memberId
   //   without a token): enrollment of ?memberId as given, activity scoped to the Host app.
+  // An unpublished or deleted activity is 404 unless the token's member may see it, and online session links
+  // only go to a token's member who holds a ticket for that session (see ActivityService.getActivityByMemberId).
   @Get(':activity_id')
   async getActivityByMemberId(
     @Req() request: Request,
@@ -99,13 +110,21 @@ export class ActivityController {
         : typeof memberId === 'string'
         ? memberId
         : undefined;
+      const viewer: ActivityViewer | undefined = caller
+        ? {
+            memberId: caller.memberId,
+            isManager: isAppOwnerOrHasAnyPermission(caller, ACTIVITY_MANAGER_PERMISSIONS),
+          }
+        : undefined;
       const res = await this.activityService.getActivityByMemberId(
         activityId,
         targetMemberId,
         includeDeleted && String(includeDeleted) === 'true',
         appId,
+        viewer,
       );
-      if (!res.id) throw new Error();
+      // Missing, other app's, or hidden from this caller: all answer the same.
+      if (!res?.id) throw new NotFoundException();
       return res;
     } catch (error) {
       this.logger.error(`Error fetching activity: ${error}`);
