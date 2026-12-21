@@ -195,6 +195,7 @@ export class ActivityInfrastructure {
         title: true,
         description: true,
         publishedAt: true,
+        deletedAt: true,
         isParticipantsVisible: true,
         supportLocales: true,
         activityTags: {
