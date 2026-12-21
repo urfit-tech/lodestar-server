@@ -1,4 +1,4 @@
-import { UnauthorizedException } from '@nestjs/common';
+import { NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { ActivityController } from './activity.controller';
 import { ActivityService } from './activity.service';
 
@@ -18,6 +18,18 @@ describe('ActivityController member scoping', () => {
       permissions: ['CHECK_MEMBER_PAGE_ACTIVITY_INFO'],
     },
     owner: { appId: 'appA', memberId: 'owner', role: 'app-owner', permissions: [] },
+    activityAdmin: {
+      appId: 'appA',
+      memberId: 'activityAdmin',
+      role: 'general-member',
+      permissions: ['ACTIVITY_ADMIN'],
+    },
+    activityNormal: {
+      appId: 'appA',
+      memberId: 'activityNormal',
+      role: 'general-member',
+      permissions: ['ACTIVITY_NORMAL', 'ACTIVITY_ENROLLMENT_READ'],
+    },
   };
   const req = (query: Record<string, any>) => ({ query, headers: { host: 'shop.appB.example' } } as any);
 
@@ -45,6 +57,7 @@ describe('ActivityController member scoping', () => {
         'storefrontMember',
         undefined,
         'appB',
+        undefined,
       );
     });
 
@@ -57,12 +70,18 @@ describe('ActivityController member scoping', () => {
     it("returns the caller's own enrollment with a token, scoped to the token app", async () => {
       await controller.getActivityByMemberId(req({ memberId: 'self' }), 'activity1', 'Bearer self');
       expect(appService.getAppInfoByHost).not.toHaveBeenCalled();
-      expect(activityService.getActivityByMemberId).toHaveBeenCalledWith('activity1', 'self', undefined, 'appA');
+      expect(activityService.getActivityByMemberId).toHaveBeenCalledWith('activity1', 'self', undefined, 'appA', {
+        memberId: 'self',
+        isManager: false,
+      });
     });
 
     it("ignores another member's id for a general member", async () => {
       await controller.getActivityByMemberId(req({ memberId: 'victim' }), 'activity1', 'Bearer self');
-      expect(activityService.getActivityByMemberId).toHaveBeenCalledWith('activity1', 'self', undefined, 'appA');
+      expect(activityService.getActivityByMemberId).toHaveBeenCalledWith('activity1', 'self', undefined, 'appA', {
+        memberId: 'self',
+        isManager: false,
+      });
     });
 
     it('lets activity-info staff and the app owner pass another member id', async () => {
@@ -79,6 +98,27 @@ describe('ActivityController member scoping', () => {
         UnauthorizedException,
       );
       expect(activityService.getActivityByMemberId).not.toHaveBeenCalled();
+    });
+
+    it('marks only the app owner and ACTIVITY_ADMIN as managers', async () => {
+      for (const token of ['owner', 'activityAdmin', 'activityNormal', 'staff', 'self']) {
+        await controller.getActivityByMemberId(req({}), 'activity1', `Bearer ${token}`);
+      }
+      expect(activityService.getActivityByMemberId.mock.calls.map(call => call[4])).toEqual([
+        { memberId: 'owner', isManager: true },
+        { memberId: 'activityAdmin', isManager: true },
+        { memberId: 'activityNormal', isManager: false },
+        { memberId: 'staff', isManager: false },
+        { memberId: 'self', isManager: false },
+      ]);
+    });
+
+    it('answers 404 when the activity is missing or hidden from the caller', async () => {
+      activityService.getActivityByMemberId.mockResolvedValue(null);
+      await expect(controller.getActivityByMemberId(req({}), 'activity1')).rejects.toBeInstanceOf(NotFoundException);
+      await expect(controller.getActivityByMemberId(req({}), 'activity1', 'Bearer self')).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
     });
   });
 
@@ -105,6 +145,8 @@ describe('ActivityService.getActivityByMemberId without a member', () => {
     const activityInfra = {
       getPublishedActivity: jest.fn().mockResolvedValue({
         id: 'activity1',
+        publishedAt: new Date('2020-01-01T00:00:00Z'),
+        deletedAt: null,
         activityTickets: [
           {
             id: 'ticket1',
