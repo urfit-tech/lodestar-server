@@ -33,6 +33,15 @@ describe('InvoiceRunner (e2e)', () => {
   let application: INestApplication;
   const ezpayClient = {
     issue: jest.fn(),
+    search: jest.fn(),
+  };
+  const invoiceNotFound = { Status: 'INV20006', Message: '查無發票資料', Result: null };
+
+  // 失敗後要等到 nextRetryAt 才會再被處理；測試裡直接把等待時間清掉
+  const makeRetryDue = async (manager: EntityManager, paymentNo: string) => {
+    await manager.query(`UPDATE payment_log SET invoice_options = invoice_options - 'nextRetryAt' WHERE no = $1`, [
+      paymentNo,
+    ]);
   };
 
   let manager: EntityManager;
@@ -154,6 +163,7 @@ describe('InvoiceRunner (e2e)', () => {
           ]),
         ),
       );
+      await makeRetryDue(manager, givenPayment.no);
       await expect(invoiceRunner.execute(manager)).rejects.toEqual(
         new Error(
           JSON.stringify([
@@ -429,6 +439,8 @@ describe('InvoiceRunner (e2e)', () => {
         .mockImplementationOnce(() => libSomethingFail)
         .mockImplementationOnce(() => success)
         .mockImplementationOnce(() => libShouldNotAppearFail);
+      // 重試前會先向 ezPay 確認先前的自訂編號沒有發票
+      ezpayClient.search.mockImplementation(() => invoiceNotFound);
 
       const invoiceRunner = application.get<InvoiceRunner>(Runner);
 
@@ -494,10 +506,18 @@ describe('InvoiceRunner (e2e)', () => {
             retry: 1,
           });
         }
+        await makeRetryDue(manager, payment.no);
         await invoiceRunner.execute(manager);
         await invoiceRunner.execute(manager);
         await invoiceRunner.execute(manager);
         await invoiceRunner.execute(manager);
+
+        expect(ezpayClient.search).toHaveBeenCalledTimes(1);
+        expect(ezpayClient.issue).toHaveBeenCalledTimes(2);
+        // 第二次嘗試換了新的自訂編號
+        expect(ezpayClient.issue.mock.calls[0][1].MerchantOrderNo).not.toEqual(
+          ezpayClient.issue.mock.calls[1][1].MerchantOrderNo,
+        );
 
         const orderLog = await manager.getRepository(OrderLog).findOneBy({ paymentLogs: { no: payment.no } });
         const paymentLog = await manager.getRepository(PaymentLog).findOneBy({ no: payment.no });
@@ -536,6 +556,7 @@ describe('InvoiceRunner (e2e)', () => {
         .mockImplementationOnce(() => libSomethingFail)
         .mockImplementationOnce(() => libAnotherFail)
         .mockImplementationOnce(() => libShouldNotAppearFail);
+      ezpayClient.search.mockImplementation(() => invoiceNotFound);
 
       const invoiceRunner = application.get<InvoiceRunner>(Runner);
 
@@ -593,6 +614,7 @@ describe('InvoiceRunner (e2e)', () => {
 
         let failedOrderLog: OrderLog, failedPaymentLog: PaymentLog;
         for (let i = 0; i < 4; i += 1) {
+          await makeRetryDue(manager, payment.no);
           await invoiceRunner.execute(manager);
           failedOrderLog = await manager.getRepository(OrderLog).findOneBy({ paymentLogs: { no: payment.no } });
           failedPaymentLog = await manager.getRepository(PaymentLog).findOneBy({ no: payment.no });
@@ -604,6 +626,7 @@ describe('InvoiceRunner (e2e)', () => {
             });
           }
         }
+        await makeRetryDue(manager, payment.no);
         await invoiceRunner.execute(manager);
         failedOrderLog = await manager.getRepository(OrderLog).findOneBy({ paymentLogs: { no: payment.no } });
         failedPaymentLog = await manager.getRepository(PaymentLog).findOneBy({ no: payment.no });

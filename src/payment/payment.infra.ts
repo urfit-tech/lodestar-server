@@ -2,6 +2,8 @@ import { And, EntityManager, Equal, In, IsNull, LessThan, MoreThan, Not, Raw } f
 import { isArray } from 'lodash';
 import { Injectable } from '@nestjs/common';
 
+import { INVOICE_MAX_RETRY } from '~/invoice/invoice.retry';
+
 import { PaymentLog } from './payment_log.entity';
 import { PaymentMethod } from './payment_method.entity';
 import dayjs from 'dayjs';
@@ -17,7 +19,7 @@ export class PaymentInfrastructure {
         invoiceIssuedAt: IsNull(),
         invoiceOptions: Raw(
           alias =>
-            `(${alias} ->> 'status' IS NULL OR (${alias} ->> 'status' != 'SUCCESS' AND (${alias} ->> 'retry')::numeric < 5)) AND (${alias} ->'skipIssueInvoice' IS NULL OR ${alias} ->>'skipIssueInvoice' != 'true')`,
+            `(${alias} ->> 'status' IS NULL OR (${alias} ->> 'status' != 'SUCCESS' AND (${alias} ->> 'retry')::numeric < ${INVOICE_MAX_RETRY})) AND (${alias} ->> 'nextRetryAt' IS NULL OR (${alias} ->> 'nextRetryAt')::timestamptz <= now()) AND (${alias} ->'skipIssueInvoice' IS NULL OR ${alias} ->>'skipIssueInvoice' != 'true')`,
         ),
         paidAt: And(LessThan(dayjs.utc().toDate()), MoreThan(dayjs.utc().subtract(3, 'day').toDate())),
         gateway: Not(In(['lodestar', 'manual'])),

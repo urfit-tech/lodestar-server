@@ -5,6 +5,13 @@ import querystring from 'querystring';
 
 import { UtilityService } from '~/utility/utility.service';
 
+/**
+ * 單次 ezPay 請求的等待上限。
+ * 沒有上限時，ezPay 不回應會讓 InvoiceRunner 卡到被 Runner 的逾時機制強制結束行程，
+ * 該輪已送出的請求就不會留下任何紀錄。
+ */
+export const EZPAY_REQUEST_TIMEOUT_MS = 10000;
+
 export type EzpayClientResponse = {
   Status: string;
   Message: string;
@@ -20,6 +27,8 @@ export type EzpayClientResponse = {
     QRcodeR: string;
     CheckCode: string;
     CreateTime: string;
+    /** 只有查詢發票會回傳：1 = 已開立、2 = 已作廢。 */
+    InvoiceStatus?: string;
   } | null;
 };
 
@@ -32,12 +41,24 @@ export type EzpayCredentials = {
   };
 };
 
+export type EzpayRequestOptions = {
+  /** 這次請求的等待上限（毫秒），未指定時使用 EZPAY_REQUEST_TIMEOUT_MS。 */
+  timeoutMs?: number;
+};
+
 type EzpayIssueParams = Record<string, any>;
 
-type EzpaySearchParams = {
+type EzpaySearchByInvoiceNumberParams = {
   invoiceNumber: string;
   invoiceRandomNumber: string;
 };
+
+type EzpaySearchByMerchantOrderNoParams = {
+  merchantOrderNo: string;
+  totalAmt: number;
+};
+
+type EzpaySearchParams = EzpaySearchByInvoiceNumberParams | EzpaySearchByMerchantOrderNoParams;
 
 type EzpayRevokeParams = {
   invoiceNumber: string;
@@ -76,7 +97,52 @@ export class EzpayClient {
     return this.utilityService.encrypt(hashKey, hashIV, postData);
   }
 
-  async issue(credentials: EzpayCredentials, params: EzpayIssueParams): Promise<EzpayClientResponse> {
+  /**
+   * 送出請求並限制等待時間。
+   * axios 的 timeout 只計算連線閒置的時間，另外用 CancelToken 設一個總時間上限，
+   * 確保不論 ezPay 是完全不回應還是回應得很慢，都會在 timeoutMs 內結束。
+   */
+  private async post(
+    dryRun: boolean,
+    path: string,
+    merchantId: string,
+    postData: string,
+    requestOptions?: EzpayRequestOptions,
+  ) {
+    const timeoutMs = requestOptions?.timeoutMs > 0 ? requestOptions.timeoutMs : EZPAY_REQUEST_TIMEOUT_MS;
+    const source = axios.CancelToken.source();
+    const timer = setTimeout(() => source.cancel(`ezPay ${path} did not respond within ${timeoutMs}ms`), timeoutMs);
+
+    try {
+      return await axios.post(
+        `${this.endpoint(dryRun)}/${path}`,
+        querystring.stringify({
+          MerchantID_: merchantId,
+          PostData_: postData,
+        }),
+        {
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          timeout: timeoutMs,
+          cancelToken: source.token,
+        },
+      );
+    } catch (error) {
+      if (axios.isCancel(error)) {
+        throw new Error(error.message);
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async issue(
+    credentials: EzpayCredentials,
+    params: EzpayIssueParams,
+    requestOptions?: EzpayRequestOptions,
+  ): Promise<EzpayClientResponse> {
     const { merchantId, hashKey, hashIV, options } = credentials;
     const { MerchantOrderNo } = params;
 
@@ -86,34 +152,27 @@ export class EzpayClient {
       params: JSON.stringify(params),
     });
 
-    const { data } = await axios
-      .post(
-        `${this.endpoint(options ? options.dryRun : true)}/invoice_issue`,
-        querystring.stringify({
-          MerchantID_: merchantId,
-          PostData_: this.buildPostParams(hashKey, hashIV, {
-            RespondType: 'JSON',
-            Version: '1.4',
-            TimeStamp: ~~(dayjs().toDate().getTime() / 1000),
-            TransNum: '',
-            TaxType: 1,
-            Status: 1,
-            CreateStatusTime: '',
-            TaxRate: 5,
-            TaxAmt: 0,
-            ...params,
-          }),
-        }),
-        {
-          headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
-          },
-        },
-      )
-      .catch(error => {
-        console.log('error', merchantId, MerchantOrderNo, error);
-        throw error;
-      });
+    const { data } = await this.post(
+      options ? options.dryRun : true,
+      'invoice_issue',
+      merchantId,
+      this.buildPostParams(hashKey, hashIV, {
+        RespondType: 'JSON',
+        Version: '1.4',
+        TimeStamp: ~~(dayjs().toDate().getTime() / 1000),
+        TransNum: '',
+        TaxType: 1,
+        Status: 1,
+        CreateStatusTime: '',
+        TaxRate: 5,
+        TaxAmt: 0,
+        ...params,
+      }),
+      requestOptions,
+    ).catch(error => {
+      console.log('error', merchantId, MerchantOrderNo, error);
+      throw error;
+    });
     let result = null;
     try {
       result = JSON.parse(data.Result);
@@ -125,26 +184,21 @@ export class EzpayClient {
     };
   }
 
-  async revoke(credentials: EzpayCredentials, params: EzpayRevokeParams) {
+  async revoke(credentials: EzpayCredentials, params: EzpayRevokeParams, requestOptions?: EzpayRequestOptions) {
     const { merchantId, hashKey, hashIV, options } = credentials;
     const { invoiceNumber, invalidReason } = params;
-    const { data } = await axios.post(
-      `${this.endpoint(options ? options.dryRun : false)}/invoice_invalid`,
-      querystring.stringify({
-        MerchantID_: merchantId.toString(),
-        PostData_: this.buildPostParams(hashKey, hashIV, {
-          RespondType: 'JSON',
-          Version: '1.0',
-          TimeStamp: ~~(Date.now() / 1000),
-          InvoiceNumber: invoiceNumber,
-          InvalidReason: invalidReason,
-        }),
+    const { data } = await this.post(
+      options ? options.dryRun : false,
+      'invoice_invalid',
+      merchantId.toString(),
+      this.buildPostParams(hashKey, hashIV, {
+        RespondType: 'JSON',
+        Version: '1.0',
+        TimeStamp: ~~(Date.now() / 1000),
+        InvoiceNumber: invoiceNumber,
+        InvalidReason: invalidReason,
       }),
-      {
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-      },
+      requestOptions,
     );
     return {
       ...data,
@@ -152,25 +206,38 @@ export class EzpayClient {
     };
   }
 
-  async search(credentials: EzpayCredentials, params: EzpaySearchParams): Promise<EzpayClientResponse> {
+  /**
+   * 查詢發票。可用「發票號碼 + 隨機碼」（SearchType 0）或「自訂編號 + 發票金額」（SearchType 1）查詢。
+   * 查無資料時 Status 為 INV20006。
+   */
+  async search(
+    credentials: EzpayCredentials,
+    params: EzpaySearchParams,
+    requestOptions?: EzpayRequestOptions,
+  ): Promise<EzpayClientResponse> {
     const { merchantId, hashKey, hashIV, options } = credentials;
-    const { data } = await axios.post(
-      `${this.endpoint(options ? options.dryRun : true)}/invoice_search`,
-      querystring.stringify({
-        MerchantID_: merchantId,
-        PostData_: this.buildPostParams(hashKey, hashIV, {
-          RespondType: 'JSON',
-          Version: '1.3',
-          TimeStamp: ~~(dayjs().toDate().getTime() / 1000),
-          InvoiceNumber: params.invoiceNumber,
-          RandomNum: params.invoiceRandomNumber,
-        }),
+    const searchFields =
+      'merchantOrderNo' in params
+        ? {
+            SearchType: '1',
+            MerchantOrderNo: params.merchantOrderNo,
+            TotalAmt: params.totalAmt,
+          }
+        : {
+            InvoiceNumber: params.invoiceNumber,
+            RandomNum: params.invoiceRandomNumber,
+          };
+    const { data } = await this.post(
+      options ? options.dryRun : true,
+      'invoice_search',
+      merchantId,
+      this.buildPostParams(hashKey, hashIV, {
+        RespondType: 'JSON',
+        Version: '1.3',
+        TimeStamp: ~~(dayjs().toDate().getTime() / 1000),
+        ...searchFields,
       }),
-      {
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-      },
+      requestOptions,
     );
 
     let result = null;

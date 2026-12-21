@@ -9,7 +9,7 @@ import { PaymentInfrastructure } from '~/payment/payment.infra';
 import { PaymentLog } from '~/payment/payment_log.entity';
 import { Invoice } from '~/invoice/invoice.entity';
 
-import { EzpayClient, EzpayClientResponse } from './ezpay_client';
+import { EZPAY_REQUEST_TIMEOUT_MS, EzpayClient, EzpayClientResponse, EzpayCredentials } from './ezpay_client';
 import { InvoiceInfrastructure } from './invoice.infra';
 import { InvoiceInfo } from './invoice.dto';
 import { getRoundedListWithCompensation, parseStringSplitValue, RoundMethodsForCompensation } from '~/utils';
@@ -33,6 +33,19 @@ import {
 } from 'ramda';
 import { InvoiceLogInfrastructure } from './invoice_log.infra';
 import { InvoiceLog } from './invoice_log.entity';
+import {
+  EZPAY_DUPLICATE_ORDER_NO,
+  EZPAY_INVOICE_NOT_FOUND,
+  EZPAY_INVOICE_STATUS_VOIDED,
+  INVOICE_MAX_RETRY,
+  InvoiceDeferredError,
+  buildMerchantOrderNo,
+  getNextRetryAt,
+  parseEzpayTime,
+} from './invoice.retry';
+
+/** 距離這一輪的截止時間少於這個毫秒數時，不再對 ezPay 發出新的請求。 */
+const MIN_EZPAY_CALL_MS = 2000;
 
 type InvoiceOptions = {
   appId: string;
@@ -189,49 +202,122 @@ export class InvoiceService {
     }
   }
 
-  public async issueInvoiceByPayment(payment: PaymentLog, manager: EntityManager) {
-    const { order, no: paymentNo, options, price, invoiceOptions: invoiceInfo } = payment;
+  /**
+   * 依付款紀錄自動開立發票（InvoiceRunner 使用）。
+   *
+   * 每筆付款自成一個交易（外層已有交易時為 savepoint），失敗只回復這一筆，
+   * 失敗紀錄則寫在交易之外，不會跟著被回復。
+   * deadline（毫秒時間戳）是這一輪必須結束的時間，用來限制對 ezPay 的等待。
+   */
+  public async issueInvoiceByPayment(payment: PaymentLog, manager: EntityManager, options?: { deadline?: number }) {
+    const { no: paymentNo } = payment;
 
     try {
-      const paymentLogs = await this.paymentInfra.getPaymentLogsByOrderIds([order.id], manager);
-      const invoices = await this.invoiceInfra.getInvoicesByOrderIds([order.id], manager);
-      const { orderProducts, orderDiscounts, shipping, invoiceOptions } = order;
-      const orderProductsPrice = orderProducts.map(prod => prod.price);
-      const paymentLogsPrice = paymentLogs.map(log => log.price);
-      const invoicePrice = invoices.map(invoice => invoice.price);
-      if (sum(paymentLogsPrice) > sum(orderProductsPrice)) {
-        this.logger.log(
-          `Issues Invoice Failed: the total amount exceeds by ${order.id} in payments ${paymentLogs.map(
-            log => log.no,
-          )}`,
+      await manager.transaction(txManager => this._issueInvoiceByPayment(payment, txManager, options?.deadline));
+    } catch (error) {
+      if (error instanceof InvoiceDeferredError) {
+        this.logger.log(error.message);
+        return;
+      }
+      await manager.transaction(txManager =>
+        this.updateOrderAndPaymentLogInvoiceOptionsByPaymentNo(
+          paymentNo,
+          {
+            status: 'LODESTAR_FAIL',
+            reason: error.message,
+          },
+          undefined,
+          txManager,
+        ),
+      );
+      throw error;
+    }
+  }
+
+  private async _issueInvoiceByPayment(payment: PaymentLog, manager: EntityManager, deadline?: number) {
+    const { order, no: paymentNo, options, price, invoiceOptions: invoiceInfo } = payment;
+
+    // 鎖住這筆付款，避免另一個 InvoiceRunner 同時處理同一筆；已被鎖住或已開立就略過
+    const lockedPayment = await manager.getRepository(PaymentLog).findOne({
+      where: { no: paymentNo },
+      lock: { mode: 'pessimistic_write', onLocked: 'skip_locked' },
+    });
+    if (!lockedPayment) {
+      this.logger.log(`[PaymentNo: ${paymentNo}] is being processed elsewhere, skipped`);
+      return;
+    }
+    if (lockedPayment.invoiceIssuedAt || lockedPayment.invoiceOptions?.['status'] === 'SUCCESS') {
+      this.logger.log(`[PaymentNo: ${paymentNo}] invoice already issued, skipped`);
+      return;
+    }
+
+    const paymentLogs = await this.paymentInfra.getPaymentLogsByOrderIds([order.id], manager);
+    const invoices = await this.invoiceInfra.getInvoicesByOrderIds([order.id], manager);
+    const { orderProducts, orderDiscounts, shipping, invoiceOptions } = order;
+    const orderProductsPrice = orderProducts.map(prod => prod.price);
+    const paymentLogsPrice = paymentLogs.map(log => log.price);
+    const invoicePrice = invoices.map(invoice => invoice.price);
+    if (sum(paymentLogsPrice) > sum(orderProductsPrice)) {
+      this.logger.log(
+        `Issues Invoice Failed: the total amount exceeds by ${order.id} in payments ${paymentLogs.map(log => log.no)}`,
+      );
+      return;
+    }
+    if (sum(invoicePrice) >= sum(orderProductsPrice)) {
+      this.logger.log(
+        `Issues Invoice Failed: the total amount exceeds by ${order.id} in invoices ${invoices.map(
+          invoice => invoice.no,
+        )}`,
+      );
+      return;
+    }
+    const { member } = order;
+    const appId = member.appId;
+    const card4No = options?.card4No;
+    const comment = invoiceInfo?.invoiceComment;
+    const invoiceComment = `${comment ? comment : card4No ? `信用卡末四碼 ${card4No}` : options?.paymentType || ''}`;
+
+    const appSettings = await this.appService.getAppSettings(appId, manager);
+    const appInvoiceGateway = await this.checkInvoiceGatewayConfig(appId, payment.invoiceGatewayId, manager);
+
+    this.logger.log(`issuing invoice of paymentNo: ${paymentNo}`);
+
+    const ezpayCredentials = EzpayClient.formCredentials(appInvoiceGateway.options);
+    // retry = 已記錄的嘗試次數，也就是這一次嘗試的序號（0 = 第一次）
+    const attempt = parseInt(lockedPayment.invoiceOptions?.['retry']) || 0;
+
+    // 重試會換新的自訂編號。換之前先向 ezPay 確認先前用過的編號是否其實已開出發票
+    // （例如上次請求逾時、或開立後行程中斷而沒有留下紀錄），避免重複開立。
+    for (let previousAttempt = 0; previousAttempt < attempt; previousAttempt += 1) {
+      const previousMerchantOrderNo = buildMerchantOrderNo(paymentNo, previousAttempt);
+      const existingInvoice = await this.findInvoiceAtGateway(
+        ezpayCredentials,
+        previousMerchantOrderNo,
+        price,
+        paymentNo,
+        deadline,
+      );
+      if (existingInvoice) {
+        await this.settleExistingInvoice(
+          paymentNo,
+          price,
+          previousMerchantOrderNo,
+          appInvoiceGateway.id,
+          existingInvoice,
+          manager,
         );
         return;
       }
-      if (sum(invoicePrice) >= sum(orderProductsPrice)) {
-        this.logger.log(
-          `Issues Invoice Failed: the total amount exceeds by ${order.id} in invoices ${invoices.map(
-            invoice => invoice.no,
-          )}`,
-        );
-        return;
-      }
-      const { member } = order;
-      const appId = member.appId;
-      const card4No = options?.card4No;
-      const comment = invoiceInfo?.invoiceComment;
-      const invoiceComment = `${comment ? comment : card4No ? `信用卡末四碼 ${card4No}` : options?.paymentType || ''}`;
+    }
 
-      const appSettings = await this.appService.getAppSettings(appId, manager);
-      const appInvoiceGateway = await this.checkInvoiceGatewayConfig(appId, payment.invoiceGatewayId, manager);
+    const merchantOrderNo = buildMerchantOrderNo(paymentNo, attempt);
 
-      this.logger.log(`issuing invoice of paymentNo: ${paymentNo}`);
-
-      const paymentLog = await this.paymentInfra.getOneByNo(paymentNo, this.entityManager);
-      const merchantOrderNo = paymentLog.invoiceOptions['retry']
-        ? paymentNo.replace(/-/g, '').substring(0, 20).slice(0, -1) + parseInt(paymentLog.invoiceOptions['retry'])
-        : paymentNo.replace(/-/g, '').substring(0, 20);
-
-      const { invServiceResponse } = await this.issueInvoice(appInvoiceGateway.options, price, merchantOrderNo, {
+    const { invServiceResponse } = await this.issueInvoice(
+      appInvoiceGateway.options,
+      price,
+      merchantOrderNo,
+      this.getEzpayTimeout(paymentNo, deadline),
+      {
         appId,
         name: invoiceOptions['name'] || member.name,
         email: invoiceOptions['email'] || member.email,
@@ -258,64 +344,181 @@ export class InvoiceService {
         uniformTitle: invoiceOptions['uniformTitle'],
         citizenCode: invoiceOptions['citizenCode'],
         kioskPrintFlag: invoiceOptions['kioskPrintFlag'],
-      });
-      const invoiceNumber = invServiceResponse.Result?.['InvoiceNumber'];
-      const invoiceTransNo = invServiceResponse.Result?.['InvoiceTransNo'];
-      const invoiceRandomNumber = invServiceResponse.Result?.['RandomNum'];
+      },
+    );
 
-      const toUpdateInvoiceOptions =
-        invServiceResponse.Status === 'SUCCESS'
-          ? {
-              invoiceTransNo: invoiceTransNo,
-              invoiceRandomNumber: invoiceRandomNumber,
-              invoiceNumber: invoiceNumber,
-            }
-          : {
-              reason: invServiceResponse.Message,
-            };
-
-      const orderLogs = await this.updateOrderAndPaymentLogInvoiceOptionsByPaymentNo(
-        paymentNo,
-        {
-          status: invServiceResponse.Status,
-          ...toUpdateInvoiceOptions,
-        },
-        invServiceResponse.Status === 'SUCCESS' ? dayjs().toDate() : undefined,
-        manager,
-      );
-      this.logger.log(`[PaymentNo: ${paymentNo}] updated order logs ${orderLogs.map(({ id }) => id).join(', ')}`);
-
-      await this.insertInvoiceLog(
+    if (invServiceResponse.Status === EZPAY_DUPLICATE_ORDER_NO) {
+      // ezPay 表示這個編號已經用過：可能是先前的請求其實已開出發票，只是我們沒有收到結果
+      const existingInvoice = await this.findInvoiceAtGateway(
+        ezpayCredentials,
         merchantOrderNo,
-        invServiceResponse.Status,
-        invServiceResponse.Message,
-        orderLogs[0].id,
-        appInvoiceGateway.id,
-        invoiceNumber,
-        invoiceTransNo,
-        invoiceRandomNumber,
-        invServiceResponse,
-        manager,
+        price,
+        paymentNo,
+        deadline,
       );
-
-      if (invServiceResponse.Status === 'SUCCESS') {
-        const orderId = orderLogs[0].id;
-        if (orderId && invoiceNumber) {
-          await this.insertInvoice(orderId, invoiceNumber, price, invServiceResponse, manager);
-          this.logger.log(`Invoice ${invoiceNumber} issued with order_log_id ${orderId}`);
-        }
+      if (existingInvoice) {
+        await this.settleExistingInvoice(
+          paymentNo,
+          price,
+          merchantOrderNo,
+          appInvoiceGateway.id,
+          existingInvoice,
+          manager,
+        );
+        return;
       }
-    } catch (error) {
+    }
+
+    const invoiceNumber = invServiceResponse.Result?.['InvoiceNumber'];
+    const invoiceTransNo = invServiceResponse.Result?.['InvoiceTransNo'];
+    const invoiceRandomNumber = invServiceResponse.Result?.['RandomNum'];
+
+    const toUpdateInvoiceOptions =
+      invServiceResponse.Status === 'SUCCESS'
+        ? {
+            invoiceTransNo: invoiceTransNo,
+            invoiceRandomNumber: invoiceRandomNumber,
+            invoiceNumber: invoiceNumber,
+          }
+        : {
+            reason: invServiceResponse.Message,
+          };
+
+    const orderLogs = await this.updateOrderAndPaymentLogInvoiceOptionsByPaymentNo(
+      paymentNo,
+      {
+        status: invServiceResponse.Status,
+        ...toUpdateInvoiceOptions,
+      },
+      invServiceResponse.Status === 'SUCCESS' ? dayjs().toDate() : undefined,
+      manager,
+    );
+    this.logger.log(`[PaymentNo: ${paymentNo}] updated order logs ${orderLogs.map(({ id }) => id).join(', ')}`);
+
+    await this.insertInvoiceLog(
+      merchantOrderNo,
+      invServiceResponse.Status,
+      invServiceResponse.Message,
+      orderLogs[0].id,
+      appInvoiceGateway.id,
+      invoiceNumber,
+      invoiceTransNo,
+      invoiceRandomNumber,
+      invServiceResponse,
+      manager,
+    );
+
+    if (invServiceResponse.Status === 'SUCCESS') {
+      const orderId = orderLogs[0].id;
+      if (orderId && invoiceNumber) {
+        await this.insertInvoice(orderId, invoiceNumber, price, invServiceResponse, manager);
+        this.logger.log(`Invoice ${invoiceNumber} issued with order_log_id ${orderId}`);
+      }
+    }
+  }
+
+  /** 這次 ezPay 請求可以等待的時間；這一輪剩餘時間不足時丟出 InvoiceDeferredError，留到下一輪。 */
+  private getEzpayTimeout(paymentNo: string, deadline?: number): number {
+    if (!deadline) {
+      return EZPAY_REQUEST_TIMEOUT_MS;
+    }
+    const remaining = deadline - Date.now();
+    if (remaining < MIN_EZPAY_CALL_MS) {
+      throw new InvoiceDeferredError(paymentNo);
+    }
+    return Math.min(EZPAY_REQUEST_TIMEOUT_MS, remaining);
+  }
+
+  /**
+   * 用「自訂編號 + 發票金額」向 ezPay 查詢是否已有發票。
+   * 有（含已作廢）回傳查詢結果，查無資料回傳 null；無法確認時丟出錯誤，由呼叫端停止這次嘗試，
+   * 不在不確定的情況下開立新發票。
+   */
+  private async findInvoiceAtGateway(
+    ezpayCredentials: EzpayCredentials,
+    merchantOrderNo: string,
+    amount: number,
+    paymentNo: string,
+    deadline?: number,
+  ): Promise<EzpayClientResponse | null> {
+    const response = await this.ezpayClient.search(
+      ezpayCredentials,
+      { merchantOrderNo, totalAmt: Math.round(Number(amount)) },
+      { timeoutMs: this.getEzpayTimeout(paymentNo, deadline) },
+    );
+    if (response.Status === EZPAY_INVOICE_NOT_FOUND) {
+      return null;
+    }
+    if (response.Status !== 'SUCCESS' || !response.Result?.InvoiceNumber) {
+      throw new Error(
+        `cannot confirm with ezPay whether ${merchantOrderNo} already has an invoice: ${response.Status} ${response.Message}`,
+      );
+    }
+    return response;
+  }
+
+  /**
+   * ezPay 已有這筆付款的發票：不再開立，把既有發票記回系統。
+   * 已作廢的發票不自動重開（作廢是人為操作，原因未知），停止重試並留下紀錄等人工確認。
+   */
+  private async settleExistingInvoice(
+    paymentNo: string,
+    price: number,
+    merchantOrderNo: string,
+    appInvoiceGatewayId: string,
+    existingInvoice: EzpayClientResponse,
+    manager: EntityManager,
+  ): Promise<void> {
+    const { InvoiceNumber, InvoiceTransNo, RandomNum, InvoiceStatus, CreateTime } = existingInvoice.Result;
+
+    if (InvoiceStatus === EZPAY_INVOICE_STATUS_VOIDED) {
+      const reason = `ezPay 已有作廢的發票 ${InvoiceNumber}（自訂編號 ${merchantOrderNo}），未自動重開，請人工確認`;
       await this.updateOrderAndPaymentLogInvoiceOptionsByPaymentNo(
         paymentNo,
-        {
-          status: 'LODESTAR_FAIL',
-          reason: error.message,
-        },
+        { status: EZPAY_DUPLICATE_ORDER_NO, reason },
         undefined,
         manager,
+        { giveUp: true },
       );
-      throw error;
+      return;
+    }
+
+    const orderLogs = await this.updateOrderAndPaymentLogInvoiceOptionsByPaymentNo(
+      paymentNo,
+      {
+        status: 'SUCCESS',
+        invoiceTransNo: InvoiceTransNo,
+        invoiceRandomNumber: RandomNum,
+        invoiceNumber: InvoiceNumber,
+        recoveredAt: dayjs().toISOString(),
+      },
+      parseEzpayTime(CreateTime) || dayjs().toDate(),
+      manager,
+    );
+    const orderId = orderLogs[0]?.id;
+    this.logger.warn(
+      `[PaymentNo: ${paymentNo}] invoice ${InvoiceNumber} was already issued at ezPay as ${merchantOrderNo}; recorded without issuing again`,
+    );
+    if (!orderId) {
+      return;
+    }
+
+    await this.insertInvoiceLog(
+      merchantOrderNo,
+      'SUCCESS',
+      'recovered by invoice_search',
+      orderId,
+      appInvoiceGatewayId,
+      InvoiceNumber,
+      InvoiceTransNo,
+      RandomNum,
+      existingInvoice,
+      manager,
+    );
+
+    const recordedInvoices = await this.invoiceInfra.getInvoicesByOrderIds([orderId], manager);
+    if (!recordedInvoices.some(invoice => invoice.no === InvoiceNumber)) {
+      await this.insertInvoice(orderId, InvoiceNumber, price, existingInvoice, manager);
     }
   }
 
@@ -408,6 +611,7 @@ export class InvoiceService {
     invoiceGatewayConfig: object,
     amount: number,
     merchantOrderNo: string,
+    timeoutMs: number,
     options: InvoiceOptions,
   ) {
     let invoiceAttrs: { [key: string]: any } = {};
@@ -527,53 +731,83 @@ export class InvoiceService {
       .join('|');
 
     const ezpayCredentials = EzpayClient.formCredentials(invoiceGatewayConfig);
-    const invServiceResponse = await this.ezpayClient.issue(ezpayCredentials, {
-      ItemAmt,
-      ItemCount,
-      ItemName,
-      ItemPrice,
-      ItemUnit,
-      Amt: Math.round(Amt),
-      TotalAmt: Math.round(amount),
-      TaxAmt,
-      BuyerName: options.name || '',
-      BuyerEmail: options.email || '',
-      PrintFlag: 'Y',
-      Comment: options.comment,
-      MerchantOrderNo: merchantOrderNo,
-      ...invoiceAttrs,
-      ...taxOptions,
-    });
+    const invServiceResponse = await this.ezpayClient.issue(
+      ezpayCredentials,
+      {
+        ItemAmt,
+        ItemCount,
+        ItemName,
+        ItemPrice,
+        ItemUnit,
+        Amt: Math.round(Amt),
+        TotalAmt: Math.round(amount),
+        TaxAmt,
+        BuyerName: options.name || '',
+        BuyerEmail: options.email || '',
+        PrintFlag: 'Y',
+        Comment: options.comment,
+        MerchantOrderNo: merchantOrderNo,
+        ...invoiceAttrs,
+        ...taxOptions,
+      },
+      { timeoutMs },
+    );
     return {
       Amt,
       invServiceResponse,
     };
   }
 
+  /**
+   * 把開立結果寫回 order_log 與 payment_log，並累計嘗試次數（retry）。
+   * 失敗時一併寫入 nextRetryAt：InvoiceRunner 在那之前不會再處理這筆付款，
+   * 讓重試分散在數小時內，而不是在幾分鐘內用完。giveUp 表示這筆不應再自動重試。
+   */
   private updateOrderAndPaymentLogInvoiceOptionsByPaymentNo(
     paymentNo: string,
     invoiceOptions: any,
     invoiceIssueAt: Date,
     entityManager?: EntityManager,
+    updateOptions?: { giveUp?: boolean },
   ) {
+    const isFailed = invoiceOptions?.status !== 'SUCCESS';
+    const countRetry = (currentRetry: any): number =>
+      updateOptions?.giveUp
+        ? Math.max(INVOICE_MAX_RETRY, parseInt(currentRetry) || 0)
+        : currentRetry
+        ? parseInt(currentRetry) + 1
+        : 1;
+
     const cb = async (manager: EntityManager) => {
       const orderLogs = await this.orderInfra.getManyByPaymentNo(paymentNo, manager);
       const paymentLog = await this.paymentInfra.getOneByNo(paymentNo, manager);
 
       for (const orderLog of orderLogs) {
+        const retry = countRetry(orderLog.invoiceOptions['retry']);
         orderLog.invoiceOptions = {
           ...orderLog.invoiceOptions,
           ...invoiceOptions,
-          retry: orderLog.invoiceOptions['retry'] ? parseInt(orderLog.invoiceOptions['retry']) + 1 : 1,
+          retry,
+          nextRetryAt: isFailed ? getNextRetryAt(retry) : undefined,
         };
         orderLog.invoiceIssuedAt = invoiceIssueAt;
       }
+      const retry = countRetry(paymentLog.invoiceOptions['retry']);
       paymentLog.invoiceOptions = {
         ...paymentLog.invoiceOptions,
         ...invoiceOptions,
-        retry: paymentLog.invoiceOptions['retry'] ? parseInt(paymentLog.invoiceOptions['retry']) + 1 : 1,
+        retry,
+        nextRetryAt: isFailed ? getNextRetryAt(retry) : undefined,
       };
       paymentLog.invoiceIssuedAt = invoiceIssueAt;
+
+      if (isFailed && retry >= INVOICE_MAX_RETRY) {
+        // 不會再自動重試，這筆已付款的訂單沒有發票，需要有人處理
+        this.logger.error({
+          title: '發票開立已停止重試',
+          message: `paymentNo: ${paymentNo}, status: ${invoiceOptions?.status}, reason: ${invoiceOptions?.reason}`,
+        });
+      }
 
       await this.paymentInfra.save(paymentLog, manager);
       return await this.orderInfra.save(orderLogs, manager);
@@ -646,7 +880,7 @@ export class InvoiceService {
 
     invoiceLog.merchantOrderNo = merchantOrderNo;
     invoiceLog.status = status;
-    invoiceLog.message = message;
+    invoiceLog.message = message ?? '';
     invoiceLog.orderId = orderId;
     invoiceLog.appInvoiceGatewayId = appInvoiceGatewayId;
     invoiceLog.invoiceNumber = invoiceNumber;
@@ -654,7 +888,9 @@ export class InvoiceService {
     invoiceLog.invoiceRandomNumber = invoiceRandomNumber;
     invoiceLog.options = options;
     try {
-      await this.invoiceLogInfra.save(invoiceLog, manager);
+      // 另開一層交易（savepoint）：寫入紀錄失敗時只回復這一步，
+      // 否則 Postgres 會把整個交易標為失敗，連已開立的發票都記不回系統
+      await manager.transaction(txManager => this.invoiceLogInfra.save(invoiceLog, txManager));
     } catch (err) {
       this.logger.log('Invoice Log Save Error: ', JSON.stringify(err));
     }
