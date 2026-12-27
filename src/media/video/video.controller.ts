@@ -23,6 +23,8 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { APIException } from '~/api.excetion';
 import { validate as isValidUUID } from 'uuid';
 import { Request as ExpressRequest, Response } from 'express';
+import { Local } from '~/decorator';
+import { JwtMember } from '~/auth/auth.dto';
 
 @Controller({
   path: 'videos',
@@ -60,16 +62,20 @@ export class VideoController {
     @UploadedFile() file: Express.Multer.File,
     @Param('videoId') videoId: string,
     @Body() body: VideoCaptionDTO,
+    @Local('member') member: JwtMember,
   ): Promise<{ code: string; message: string; result: string }> {
     const { buffer } = file;
     try {
-      const key = await this.videoService.uploadCaption(videoId, body.key, buffer);
+      const key = await this.videoService.uploadCaption(videoId, body.key, buffer, member);
       return {
         code: 'SUCCESS',
         message: 'successfully update attachment options s3 captions',
         result: key,
       };
     } catch (err) {
+      if (err instanceof APIException && err.getStatus() === 403) {
+        throw err;
+      }
       throw new APIException({
         code: 'E_UPDATE_CAPTIONS',
         message: err.message,
@@ -82,15 +88,19 @@ export class VideoController {
   @Get(':videoId/captions')
   async getCaptions(
     @Param('videoId') videoId: string,
+    @Local('member') member: JwtMember,
   ): Promise<{ code: string; message: string; result: Array<string> }> {
     try {
-      const keys = await this.videoService.getCaptions(videoId);
+      const keys = await this.videoService.getCaptionsForMember(videoId, member);
       return {
         code: 'SUCCESS',
         message: 'successfully get s3 captions',
         result: keys,
       };
     } catch (err) {
+      if (err instanceof APIException && err.getStatus() === 403) {
+        throw err;
+      }
       throw new APIException({
         code: 'E_GET_CAPTIONS',
         message: err.message,
@@ -104,15 +114,19 @@ export class VideoController {
   async deleteCaptions(
     @Param('filename') filename: string,
     @Param('videoId') videoId: string,
+    @Local('member') member: JwtMember,
   ): Promise<{ code: string; message: string; result: Array<string> }> {
     try {
-      const keys = await this.videoService.deleteCaptions(videoId, filename);
+      const keys = await this.videoService.deleteCaptions(videoId, filename, member);
       return {
         code: 'SUCCESS',
         message: 'successfully delete s3 captions',
         result: keys,
       };
     } catch (err) {
+      if (err instanceof APIException && err.getStatus() === 403) {
+        throw err;
+      }
       throw new APIException({
         code: 'E_DELETE_CAPTIONS',
         message: err.message,
@@ -136,6 +150,7 @@ export class VideoController {
       );
 
       response.setHeader('Content-Type', 'application/x-mpegUR');
+      response.setHeader('X-Content-Type-Options', 'nosniff');
       return response.send(signedManifest);
     } catch (err) {
       throw new APIException({

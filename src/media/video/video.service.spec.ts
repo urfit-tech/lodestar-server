@@ -85,7 +85,7 @@ describe('VideoService', () => {
             callback,
           )) as typeof https.get);
     // the API side: every incoming request is relayed through proxyMediaFile
-    const startRelay = async () => {
+    const startRelay = async (relayKey = key) => {
       let relayed: Promise<void>;
       let received: () => void;
       const requestReceived = new Promise<void>(resolve => (received = resolve));
@@ -96,7 +96,7 @@ describe('VideoService', () => {
             return expressLike;
           },
         });
-        relayed = service.proxyMediaFile(key, 'Expires=1&Signature=abc', undefined, expressLike as any, 'jest');
+        relayed = service.proxyMediaFile(relayKey, 'Expires=1&Signature=abc', undefined, expressLike as any, 'jest');
         relayed.catch(() => undefined);
         received();
       });
@@ -223,6 +223,80 @@ describe('VideoService', () => {
 
       await within(relayStart, 'relay started after the viewer left');
       await expect(within(relayed, 'relay promise')).resolves.toBeUndefined();
+      expect(cdnSpy).not.toHaveBeenCalled();
+    });
+
+    const fetchHeaders = (port: number) =>
+      within(
+        new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>((resolve, reject) => {
+          http
+            .get({ host: '127.0.0.1', port, path: '/', agent: false }, response => {
+              const chunks: Buffer[] = [];
+              response.on('data', chunk => chunks.push(chunk));
+              response.on('end', () =>
+                resolve({
+                  status: response.statusCode,
+                  headers: response.headers,
+                  body: Buffer.concat(chunks).toString(),
+                }),
+              );
+            })
+            .on('error', reject);
+        }),
+        'viewer download',
+      );
+
+    // a file kept in the bucket with another type must never come back as a page on the site's domain
+    it.each([
+      ['vod/demo/a6/a63aa47f/captions/zh.vtt', 'text/vtt; charset=utf-8'],
+      ['vod/demo/a6/a63aa47f/output/hls/1080/1080_00001.ts', 'video/mp2t'],
+      ['vod-cf/demo/a6/a63aa47f/video.mp4', 'video/mp4'],
+    ])('answers %s with the type of its extension, not the stored one', async (relayKey, expectedType) => {
+      const cdn = await listen((_request, response) => {
+        response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        response.end('<html><body>stored as a page</body></html>');
+      });
+      useCdn(cdn.port);
+      const relay = await startRelay(relayKey);
+
+      const received = await fetchHeaders(relay.port);
+
+      expect(received.status).toBe(200);
+      expect(received.headers['content-type']).toBe(expectedType);
+      expect(received.headers['x-content-type-options']).toBe('nosniff');
+      expect(received.headers['content-security-policy']).toBe("default-src 'none'; sandbox");
+      await expect(within(relay.relayed(), 'relay promise')).resolves.toBeUndefined();
+    });
+
+    it('passes a CDN error on as plain text', async () => {
+      const cdn = await listen((_request, response) => {
+        response.writeHead(403, { 'content-type': 'text/html' });
+        response.end('<html>denied</html>');
+      });
+      useCdn(cdn.port);
+      const relay = await startRelay();
+
+      const received = await fetchHeaders(relay.port);
+
+      expect(received.status).toBe(403);
+      expect(received.headers['content-type']).toBe('text/plain; charset=utf-8');
+      expect(received.headers['x-content-type-options']).toBe('nosniff');
+    });
+
+    // only the prefixes the CDN serves with a signed URL are relayed
+    it.each([
+      'attachments/demo/abcd/text/zh.vtt',
+      'audios/demo/abcd.mp4',
+      'anything/demo/file.ts',
+      'vodx/demo/file.ts',
+      'vod/demo/../../attachments/demo/abcd/text/zh.vtt',
+    ])('does not relay %s', async relayKey => {
+      const cdn = await listen((_request, response) => response.end('unexpected'));
+      const cdnSpy = useCdn(cdn.port);
+
+      expect(() => service.proxyMediaFile(relayKey, '', undefined, {} as any, 'jest')).toThrow(
+        expect.objectContaining({ code: 'E_MEDIA_KEY' }),
+      );
       expect(cdnSpy).not.toHaveBeenCalled();
     });
 

@@ -18,10 +18,27 @@ import { CfVideoStreamOptions, CloudfrontVideoOptions } from './video.type';
 // user-controlled key/query to those shapes (CodeQL js/request-forgery)
 const MEDIA_KEY_PATTERN = /^[\p{L}\p{N}][\p{L}\p{N} ()._/-]*\.(ts|vtt|mp4)$/u;
 const MEDIA_SIGNATURE_PATTERN = /^[A-Za-z0-9~_.&=-]*$/;
+// Only the prefixes the media CDN serves with a signed URL are relayed. Other keys of the storage bucket
+// (attachments/, audios/, ...) are readable on the CDN without a signature, so relaying them would publish
+// them on the site's own domain.
+const MEDIA_RELAY_PREFIXES: ReadonlyArray<string> = ['vod/', 'vod-cf/'];
+// What the relay answers with is decided by the extension, never by the stored object: a file stored with
+// another type (text/html, ...) must not be rendered as a page on the site's domain.
+const MEDIA_CONTENT_TYPES: Readonly<Record<string, string>> = {
+  ts: 'video/mp2t',
+  vtt: 'text/vtt; charset=utf-8',
+  mp4: 'video/mp4',
+};
+// caption files are <language code>.vtt inside the attachment's own caption folder
+const CAPTION_FILE_PATTERN = /^[A-Za-z0-9_-]{1,32}\.vtt$/;
+const CAPTION_NAME_PATTERN = /^[A-Za-z0-9_-]{1,32}(\.vtt)?$/;
 const MEDIA_RANGE_PATTERN = /^bytes=[0-9,-]+$/;
 // printable ASCII only — keeps CRLF and other header-injection input out
 const MEDIA_USER_AGENT_PATTERN = /^[\x20-\x7E]{1,256}$/;
 import { AuthService } from '~/auth/auth.service';
+import { JwtMember } from '~/auth/auth.dto';
+import { isStaffAccount } from '~/auth/authorization.helper';
+import { Attachment } from '../attachment.entity';
 import { StorageService } from '~/utility/storage/storage.service';
 import { getSignedUrl } from 'aws-cloudfront-sign';
 
@@ -153,16 +170,50 @@ export class VideoService {
     return signedToken;
   }
 
-  public async uploadCaption(attachmentId: string, key: string, buffer: Buffer): Promise<string> {
+  // Caption files are written to / removed from the storage bucket with the server's own access, so the
+  // caller has to be staff of the app the attachment belongs to.
+  private async getAttachmentInCallerApp(
+    attachmentId: string,
+    member: JwtMember | undefined,
+    staffOnly: boolean,
+  ): Promise<Attachment> {
     const attachment = await this.mediaInfra.getById(attachmentId, this.entityManager);
-    if (attachment) {
-      await this.storageService.saveFileInBucketStorage({ Body: buffer, Key: key });
-    } else {
+    if (!attachment) {
       throw new APIException({
         code: 'E_ATTACHMENT',
         message: `cannot get the attachment`,
       });
     }
+    if (!member?.appId || attachment.appId !== member.appId || (staffOnly && !isStaffAccount(member))) {
+      throw new APIException(
+        { code: 'E_ATTACHMENT_FORBIDDEN', message: 'no permission for the captions of this attachment' },
+        403,
+      );
+    }
+    return attachment;
+  }
+
+  public async uploadCaption(
+    attachmentId: string,
+    key: string,
+    buffer: Buffer,
+    member: JwtMember | undefined,
+  ): Promise<string> {
+    const attachment = await this.getAttachmentInCallerApp(attachmentId, member, true);
+    // the admin sends <caption folder of the attachment>/<language>.vtt; nothing else may be written
+    const prefix = this.getCaptionPrefix(attachment.options);
+    if (
+      typeof key !== 'string' ||
+      !prefix ||
+      !key.startsWith(`${prefix}/`) ||
+      !CAPTION_FILE_PATTERN.test(key.slice(prefix.length + 1))
+    ) {
+      throw new APIException({
+        code: 'E_CAPTION_KEY',
+        message: 'caption key must be <language>.vtt inside the caption folder of this attachment',
+      });
+    }
+    await this.storageService.saveFileInBucketStorage({ Body: buffer, Key: key, ContentType: 'text/vtt' });
     return key;
   }
 
@@ -171,10 +222,8 @@ export class VideoService {
     return isCreatedByMediaConvert;
   }
 
-  public async getCaptions(attachmentId: string): Promise<Array<string>> {
-    const attachment = await this.mediaInfra.getById(attachmentId, this.entityManager);
-    const { options } = attachment;
-    const captionKeys = [];
+  // storage key prefix of the attachment's caption folder (no leading slash)
+  private getCaptionPrefix(options: any): string {
     const isCreatedByMediaConvert = this.isVideoSourceFromMediaConvert(options);
     const pathname = isCreatedByMediaConvert
       ? new URL(options?.cloudfront?.playPaths?.hls).pathname
@@ -182,9 +231,22 @@ export class VideoService {
     const prefix = isCreatedByMediaConvert
       ? pathname.split('/').slice(0, -3).join('/') + '/captions'
       : pathname.split('/').slice(0, -2).join('/') + '/text';
+    return prefix.substring(1);
+  }
+
+  // for the captions endpoint: the attachment has to belong to the caller's app
+  public async getCaptionsForMember(attachmentId: string, member: JwtMember | undefined): Promise<Array<string>> {
+    await this.getAttachmentInCallerApp(attachmentId, member, false);
+    return this.getCaptions(attachmentId);
+  }
+
+  public async getCaptions(attachmentId: string): Promise<Array<string>> {
+    const attachment = await this.mediaInfra.getById(attachmentId, this.entityManager);
+    const { options } = attachment;
+    const captionKeys = [];
 
     const list = await this.storageService.listFilesInBucketStorage({
-      Prefix: prefix.substring(1),
+      Prefix: this.getCaptionPrefix(options),
     });
     if (list?.Contents) {
       for (let index = 0; index < list.Contents.length; index++) {
@@ -207,10 +269,19 @@ export class VideoService {
     return result;
   }
 
-  public async deleteCaptions(attachmentId: string, filename: string): Promise<Array<string>> {
+  public async deleteCaptions(
+    attachmentId: string,
+    filename: string,
+    member: JwtMember | undefined,
+  ): Promise<Array<string>> {
+    await this.getAttachmentInCallerApp(attachmentId, member, true);
+    if (typeof filename !== 'string' || !CAPTION_NAME_PATTERN.test(filename)) {
+      throw new APIException({ code: 'E_CAPTION_KEY', message: 'invalid caption name' });
+    }
     const keys = await this.getCaptions(attachmentId);
 
-    const keysNeedToDelete = keys.filter(key => key.includes(filename));
+    // match on the file name only: the folders of the key (app id, attachment id) are not part of the caption name
+    const keysNeedToDelete = keys.filter(key => new URL(key).pathname.split('/').pop().includes(filename));
     for (const key of keysNeedToDelete) {
       await this.storageService.deleteFileAtBucketStorage({ Key: new URL(key).pathname.substring(1) });
     }
@@ -333,9 +404,15 @@ export class VideoService {
     response: Response,
     userAgent?: string,
   ): Promise<void> {
-    if (!MEDIA_KEY_PATTERN.test(key) || key.split('/').includes('..') || !MEDIA_SIGNATURE_PATTERN.test(signature)) {
+    if (
+      !MEDIA_KEY_PATTERN.test(key) ||
+      key.split('/').includes('..') ||
+      !MEDIA_SIGNATURE_PATTERN.test(signature) ||
+      !MEDIA_RELAY_PREFIXES.some(prefix => key.startsWith(prefix))
+    ) {
       throw new APIException({ code: 'E_MEDIA_KEY', message: 'invalid media path' });
     }
+    const contentType = MEDIA_CONTENT_TYPES[key.slice(key.lastIndexOf('.') + 1)];
     const base = new URL(this.awsStorageCloudFrontUrl);
     const upstreamUrl = new URL(`${this.awsStorageCloudFrontUrl}/${key}${signature ? `?${signature}` : ''}`);
     if (upstreamUrl.origin !== base.origin) {
@@ -371,11 +448,16 @@ export class VideoService {
           settle();
           return;
         }
-        response.status(upstreamRes.statusCode || 502);
-        for (const header of ['content-type', 'content-length', 'accept-ranges', 'content-range', 'cache-control']) {
+        const status = upstreamRes.statusCode || 502;
+        response.status(status);
+        for (const header of ['content-length', 'accept-ranges', 'content-range', 'cache-control']) {
           const value = upstreamRes.headers[header];
           value && response.setHeader(header, value as string);
         }
+        // the CDN's own content-type is not passed on (see MEDIA_CONTENT_TYPES); an error body is plain text
+        response.setHeader('content-type', status >= 200 && status < 300 ? contentType : 'text/plain; charset=utf-8');
+        response.setHeader('x-content-type-options', 'nosniff');
+        response.setHeader('content-security-policy', "default-src 'none'; sandbox");
         upstreamRes.pipe(response);
         upstreamRes.on('end', () => {
           upstreamEnded = true;

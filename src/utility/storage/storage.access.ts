@@ -1,6 +1,6 @@
 import { APIException } from '~/api.excetion';
 import { JwtMember } from '~/auth/auth.dto';
-import { isAppOwnerOrHasAnyPermission } from '~/auth/authorization.helper';
+import { isAppOwnerOrHasAnyPermission, isStaffAccount } from '~/auth/authorization.helper';
 import { PermissionSet } from '~/enums/PermissionSet.enum';
 
 // Who may read or write keys under a restricted top-level prefix (besides the app owner).
@@ -44,6 +44,15 @@ const isRelativeSegment = (segment: string) => segment === '.' || segment === '.
 
 const forbidden = (message: string) => new APIException({ code: 'E_STORAGE_KEY_FORBIDDEN', message }, 403);
 
+// The storage endpoints hand out signed URLs for the shared storage bucket and are only called by the admin
+// (member / coin import, export downloads, ebook upload, video upload). A plain member account has no use
+// for them, whatever the prefix: with one it could put a file of its own choosing into the bucket.
+const assertStorageStaff = (member: JwtMember | undefined): void => {
+  if (!isStaffAccount(member)) {
+    throw forbidden('storage files are for staff accounts');
+  }
+};
+
 export const canUseStoragePrefix = (prefix: string, member: JwtMember | undefined): boolean => {
   const required = Object.prototype.hasOwnProperty.call(RESTRICTED_STORAGE_PREFIX_PERMISSIONS, prefix)
     ? RESTRICTED_STORAGE_PREFIX_PERMISSIONS[prefix]
@@ -69,6 +78,7 @@ export const isStorageKeyInApp = (key: unknown, appId: string | undefined): bool
 
 // For the multipart endpoints, which receive the full key.
 export const assertStorageKeyInApp = (key: unknown, member: JwtMember | undefined): void => {
+  assertStorageStaff(member);
   if (!isStorageKeyInApp(key, member?.appId)) {
     throw forbidden('storage key must be under <prefix>/<your appId>/');
   }
@@ -88,6 +98,7 @@ export const assertStoragePrefixAndFileName = (
   fileName: unknown,
   member: JwtMember | undefined,
 ): void => {
+  assertStorageStaff(member);
   if (typeof prefix !== 'string' || prefix === '' || prefix.includes('/') || isRelativeSegment(prefix)) {
     throw forbidden('prefix must be a single path segment');
   }
