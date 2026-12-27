@@ -12,6 +12,17 @@ export const hasAnyPermission = (member: MemberLike, required: ReadonlyArray<str
 export const isAppOwnerOrHasAnyPermission = (member: MemberLike, required: ReadonlyArray<string>): boolean =>
   isAppOwner(member) || hasAnyPermission(member, required);
 
+// Roles that make an account staff by themselves; any other account is staff once it holds a permission.
+const STAFF_ROLES: ReadonlyArray<string> = [APP_OWNER_ROLE, 'content-creator'];
+
+/**
+ * True for the app owner, a content creator, or an account that holds at least one permission.
+ * A plain member account (general-member, no permission) is not staff.
+ */
+export const isStaffAccount = (member: MemberLike): boolean =>
+  !!member &&
+  (STAFF_ROLES.includes(member.role) || (Array.isArray(member.permissions) && member.permissions.length > 0));
+
 /**
  * Picks the member id a request may act on.
  * The token's member id is used unless the caller asks for another member and is the app owner or holds

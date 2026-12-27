@@ -34,6 +34,41 @@ describe('StorageController storage/upload and storage/download prefixes', () =>
     expect(storageService.getSignedUrlForDownloadStorage).toHaveBeenCalledWith('ebook/appA/content1.epub', 60);
   });
 
+  // a plain member account has no use for signed storage URLs, whatever the prefix
+  it.each(['ebook', 'attachments', 'vod', 'audios', 'a-new-prefix'])(
+    'refuses %s upload / download to a member account that is not staff',
+    async prefix => {
+      await expect(controller.uploadFileToStorageBucket(body(prefix, 'x/text/x.vtt'), member())).rejects.toMatchObject({
+        code: 'E_STORAGE_KEY_FORBIDDEN',
+      });
+      await expect(
+        controller.getDownloadUrlFromStorageBucket(body(prefix, 'x/text/x.vtt'), member()),
+      ).rejects.toMatchObject({ code: 'E_STORAGE_KEY_FORBIDDEN' });
+      expect(storageService.getSignedUrlForUploadStorage).not.toHaveBeenCalled();
+      expect(storageService.getSignedUrlForDownloadStorage).not.toHaveBeenCalled();
+    },
+  );
+
+  it('refuses multipart uploads to a member account that is not staff', async () => {
+    await expect(
+      controller.createMultipartUpload(
+        { params: { Key: 'vod/appA/ab/abcd/video/f', ContentType: 'text/html' } },
+        member(),
+      ),
+    ).rejects.toMatchObject({ code: 'E_STORAGE_KEY_FORBIDDEN' });
+    expect(storageService.createMultipartUpload).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the app owner', { role: 'app-owner' }],
+    ['a content creator', { role: 'content-creator' }],
+    ['an account holding a permission', { permissions: ['PROGRAM_NORMAL'] }],
+  ])('keeps uploads working for %s', async (_label, overrides) => {
+    await expect(controller.uploadFileToStorageBucket(body('ebook', 'content1.epub'), member(overrides))).resolves.toBe(
+      'https://s3/put',
+    );
+  });
+
   it.each(['export', 'import'])('refuses %s files to a general member', async prefix => {
     await expect(controller.getDownloadUrlFromStorageBucket(body(prefix), member())).rejects.toMatchObject({
       code: 'E_STORAGE_KEY_FORBIDDEN',
